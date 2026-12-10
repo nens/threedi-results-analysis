@@ -672,6 +672,14 @@ class SideViewDockWidget(QDockWidget):
         self.sideview_result_model.itemChanged.connect(self.result_item_toggled)
         # Also used to check whether we have a current grid
         self.current_grid_id = None
+        # Route state, only set when a flowline layer is available
+        self.route = None
+        self.route_tool = None
+        self.graph_layer = None  # We are not owner of this layer
+        self.map_visualisation = None
+        self.vl_tree_layer = None
+        # Result whose flowline layer the route uses (None when the grid's own layers are used)
+        self.route_source_result_id = None
 
         # In case this dock widget becomes (in)visible, we disable the route tool
         self.visibilityChanged.connect(self.unset_route_tool)
@@ -688,6 +696,8 @@ class SideViewDockWidget(QDockWidget):
 
         # Update table and redraw sideview
         self._add_result_to_table(item)
+        if self.route_tool is None:
+            self._build_route_for_grid(self.model.get_grid(self.current_grid_id), notify=False)
         self.side_view_plot_widget.update_water_level_cache()
 
     @pyqtSlot(ThreeDiResultItem)
@@ -719,6 +729,10 @@ class SideViewDockWidget(QDockWidget):
             check_item = self.sideview_result_model.item(row_number, 0)
             result_id = check_item.data()
             if item.id == result_id:
+                if item.id == self.route_source_result_id:
+                    # The route's layer belongs to this result: rebuild from another result of the grid
+                    self.teardown_route()
+                    self._build_route_for_grid(self.model.get_grid(self.current_grid_id), notify=False, exclude_result_id=item.id)
                 self.sideview_result_model.removeRow(row_number)
                 self.side_view_plot_widget.update_water_level_cache()
                 return
@@ -774,7 +788,7 @@ class SideViewDockWidget(QDockWidget):
         self.side_view_plot_widget.update_water_level_cache(False)
 
     def unset_route_tool(self):
-        if self.current_grid_id is None:
+        if self.route_tool is None:
             return
 
         if self.iface.mapCanvas().mapTool() is self.route_tool:
@@ -782,7 +796,7 @@ class SideViewDockWidget(QDockWidget):
             self.select_sideview_button.setChecked(False)
 
     def toggle_route_tool(self):
-        if self.current_grid_id is None:
+        if self.route_tool is None:
             return
 
         if self.iface.mapCanvas().mapTool() is self.route_tool:
@@ -797,15 +811,44 @@ class SideViewDockWidget(QDockWidget):
             self.deinitialize_route()
 
         self.current_grid_id = grid_item.id
-        layer_id = grid_item.layer_ids["flowline"]
-        # Note that we are NOT owner of this layer (that is results manager)
-        self.graph_layer = QgsProject.instance().mapLayer(layer_id)
-
-        # Init route (for shortest path)
-        self.route = Route(self.graph_layer)
 
         # Retrieve relevant results and put in table
         self._populate_result_table(grid_item)
+        self._build_route_for_grid(grid_item, notify=True)
+
+    def _find_route_layer(self, grid_item: ThreeDiGridItem, exclude_result_id=None):
+        """Return (layer_id, result_id, has_results) for the flowline layer used by the route.
+
+        The grid's own layers are preferred. Otherwise the flowline layer of the first result
+        of the grid is used (result_id is then set), skipping exclude_result_id.
+        """
+        if grid_item.layer_ids.get("flowline"):
+            return grid_item.layer_ids["flowline"], None, True
+
+        results = []
+        self.model.get_results_from_item(grid_item, False, results)
+        results = [result for result in results if result.id != exclude_result_id]
+        for result in results:
+            layer_id = result.get_layer_ids().get("flowline")
+            if layer_id:
+                return layer_id, result.id, True
+        return None, None, len(results) > 0
+
+    def _build_route_for_grid(self, grid_item: ThreeDiGridItem, notify: bool, exclude_result_id=None):
+        layer_id, result_id, has_results = self._find_route_layer(grid_item, exclude_result_id)
+        layer = QgsProject.instance().mapLayer(layer_id) if layer_id else None
+
+        if layer is None:
+            if notify and has_results:
+                messagebar_message("Sideview", "No flowline layer available for the results of this grid", 0, 3)
+            return
+
+        # Note that we are NOT owner of this layer (that is results manager)
+        self.route_source_result_id = result_id
+        self.graph_layer = layer
+
+        # Init route (for shortest path)
+        self.route = Route(self.graph_layer)
 
         # Add (internal) graph layer to canvas for testing
         # QgsProject.instance().addMapLayer(self.route.get_graph_layer(), True)
@@ -836,26 +879,36 @@ class SideViewDockWidget(QDockWidget):
         )
         QgsProject.instance().addMapLayer(self.vl_tree_layer)
 
-    def deinitialize_route(self):
+    def teardown_route(self):
+        """Remove the route tool, route and map visualisation, and clear the sideview profile and plots."""
+        if self.route_tool is None:
+            return
+
         self.reset_sideview()
+        self.route_tool.deactivated.disconnect(self.unset_route_tool)
         self.unset_route_tool()
-
-        self.current_grid_id = None
-        self.select_sideview_button.setEnabled(False)
-        self.reset_sideview_button.setEnabled(False)
-
-        self.graph_layer = None  # We are not owner of this layer
+        self.side_view_plot_widget.profile_hovered.disconnect(self.map_visualisation.hover_graph)
+        self.map_visualisation.close()
+        QgsProject.instance().removeMapLayer(self.vl_tree_layer.id())
 
         # Note that route.graph_layer is an interal layer used to build the graph,
         # only added to canvas for testing purposes
         # QgsProject.instance().removeMapLayer(self.route.get_graph_layer())
 
+        self.select_sideview_button.setEnabled(False)
+        self.reset_sideview_button.setEnabled(False)
+
+        self.graph_layer = None
+        self.route_source_result_id = None
         self.route = None
         self.route_tool = None
         self.map_visualisation = None
-        QgsProject.instance().removeMapLayer(self.vl_tree_layer)
         self.vl_tree_layer = None
         self.iface.mapCanvas().refreshAllLayers()
+
+    def deinitialize_route(self):
+        self.teardown_route()
+        self.current_grid_id = None
 
     def _populate_result_table(self, grid_item: ThreeDiGridItem):
         self.sideview_result_model.clear()
@@ -938,18 +991,15 @@ class SideViewDockWidget(QDockWidget):
     def update_dots(self, state):
         # Just redraw the whole thing for now
         self.side_view_plot_widget.show_dots = (state == Qt.CheckState.Checked)
+        if self.route is None:
+            return
         self.side_view_plot_widget.set_sideprofile(self.route.path, self.model.get_grid(self.current_grid_id))
 
     def on_close(self):
         """
         unloading widget
         """
-        if self.current_grid_id is not None:
-            self.route_tool.deactivated.disconnect(self.unset_route_tool)
-            self.unset_route_tool()
-            self.map_visualisation.close()
-            self.side_view_plot_widget.profile_hovered.disconnect(self.map_visualisation.hover_graph)
-            QgsProject.instance().removeMapLayer(self.vl_tree_layer.id())
+        self.teardown_route()
 
         self.select_sideview_button.clicked.disconnect(self.toggle_route_tool)
         self.reset_sideview_button.clicked.disconnect(self.reset_sideview)
